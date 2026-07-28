@@ -35,7 +35,7 @@ KABUPATEN_KOTA = "KAB. SERDANG BEDAGAI"    # contoh: "KAB. MALANG" / "KOTA SURAB
 KECAMATAN = "TELUK MENGKUDU"                    # contoh: "DAMPIT"
 DESA = "SIALANG BUAH"                         # contoh: "SUKOREJO"
 KELOMPOK_TANI = "KARYA TANI"                # contoh: "BERSAMA/KARYA TANI"
-NAMA_PETANI = "Misran"                  # contoh: "BUDI SANTOSO"
+NAMA_PETANI = "Gino"                  # contoh: "BUDI SANTOSO"
 
 # Opsi browser / runtime
 HEADLESS = False                 # True = browser tidak tampil
@@ -83,28 +83,71 @@ class CaptchaSolver:
         text = (text or "").strip()
         return re.sub(r"[^A-Za-z0-9]", "", text)
 
+    @staticmethod
+    def _is_subsequence(short_text: str, long_text: str) -> bool:
+        iterator = iter(long_text.lower())
+        return all(char in iterator for char in short_text.lower())
+
+    def _ocr_variants(self, image_bytes: bytes) -> list[tuple[str, str]]:
+        variants: list[tuple[str, bytes]] = [("raw", image_bytes), ("preprocess", self._preprocess(image_bytes))]
+
+        arr = np.frombuffer(image_bytes, dtype=np.uint8)
+        img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+        if img is not None:
+            gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+            for scale in (2, 3, 4):
+                resized = cv2.resize(gray, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
+                ok, gray_buf = cv2.imencode(".png", resized)
+                if ok:
+                    variants.append((f"gray_x{scale}", gray_buf.tobytes()))
+
+                _, otsu = cv2.threshold(resized, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+                ok, otsu_buf = cv2.imencode(".png", otsu)
+                if ok:
+                    variants.append((f"otsu_x{scale}", otsu_buf.tobytes()))
+
+                # Tebalkan huruf tipis seperti I/L/T yang sering hilang di OCR.
+                inverted = 255 - otsu
+                kernel = np.ones((2, 2), np.uint8)
+                thick = 255 - cv2.dilate(inverted, kernel, iterations=1)
+                ok, thick_buf = cv2.imencode(".png", thick)
+                if ok:
+                    variants.append((f"thick_x{scale}", thick_buf.tobytes()))
+
+        results: list[tuple[str, str]] = []
+        for name, data in variants:
+            text = self._clean_text(self.ocr.classification(data))
+            if text:
+                results.append((name, text))
+        return results
+
     def solve(self, image_bytes: bytes) -> str:
-        candidates: list[str] = []
-
-        raw = self._clean_text(self.ocr.classification(image_bytes))
-        if raw:
-            candidates.append(raw)
-
-        pre = self._preprocess(image_bytes)
-        pre_text = self._clean_text(self.ocr.classification(pre))
-        if pre_text and pre_text not in candidates:
-            candidates.append(pre_text)
-
-        if not candidates:
+        results = self._ocr_variants(image_bytes)
+        if not results:
             return ""
 
-        # Utamakan panjang 4-6 karakter (pola captcha situs ini)
-        def score(t: str) -> tuple[int, int]:
-            length_ok = 1 if 3 <= len(t) <= 6 else 0
-            return (length_ok, -abs(len(t) - 4))
+        raw_text = results[0][1]
+        candidates = []
+        for _, text in results:
+            if text not in candidates:
+                candidates.append(text)
 
-        candidates.sort(key=score, reverse=True)
-        return candidates[0]
+        # Jika OCR mentah tampak kehilangan karakter tipis, pilih kandidat lebih panjang
+        # yang masih mengandung urutan karakter OCR mentah (contoh: 4fsPf -> 4LfsPf).
+        if 3 <= len(raw_text) <= 6:
+            expanded = [
+                text for text in candidates
+                if len(raw_text) < len(text) <= 6 and self._is_subsequence(raw_text, text)
+            ]
+            if expanded:
+                return max(expanded, key=len)
+            return raw_text
+
+        def score(text: str) -> tuple[int, int]:
+            length_ok = 1 if 4 <= len(text) <= 6 else 0
+            return (length_ok, -abs(len(text) - 5))
+
+        return max(candidates, key=score)
 
 
 def buat_driver() -> webdriver.Chrome:
